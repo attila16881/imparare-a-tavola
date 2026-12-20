@@ -1,4 +1,4 @@
-const CACHE = "imparare-a-tavola-v8";
+const CACHE = "imparare-a-tavola-v9";
 const FILES = ["./", "./index.html", "./favicon.svg", "./icon.svg", "./manifest.webmanifest", "./sw.js"];
 
 self.addEventListener("install", (event) => {
