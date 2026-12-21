@@ -23,7 +23,7 @@ Italian course material and product copy were mixed into modules that should hav
 - `src/engine/` now schedules lessons, shuffles options, resolves speech, scores placement, and builds progress from a `CoursePack` plus learner state.
 - `src/services/` owns the encrypted profile codec, local cache, GitHub Contents API sync, and the Web Speech adapter.
 - `src/ui/` renders the active pack. Screens no longer branch on Italian strings.
-- The service worker cache is `imparare-a-tavola-v9`.
+- The service worker cache is `imparare-a-tavola-v11`.
 
 ### What stayed backward-compatible
 
@@ -133,7 +133,7 @@ sequenceDiagram
 ├── ARCHITECTURE.md              This document
 ├── index.html                   First-paint shell for the default course
 ├── public/
-│   ├── sw.js                    Offline cache, imparare-a-tavola-v9
+│   ├── sw.js                    Offline cache, imparare-a-tavola-v11
 │   ├── manifest.webmanifest
 │   ├── favicon.svg
 │   └── icon.svg
@@ -149,6 +149,7 @@ sequenceDiagram
 │   │       ├── index.ts         Assembles the Italian A1 pack
 │   │       ├── bank.ts          Core lesson items
 │   │       ├── bank-units.ts    Unit-scoped lesson items
+│   │       ├── bank-expand.ts   Extra items so each unit has 36 questions
 │   │       ├── placement-items.ts
 │   │       ├── curriculum.ts    Unit titles and Italian unit assignment
 │   │       ├── categories.ts    Categories, topics, and focus notes
@@ -231,8 +232,8 @@ Invariant: a pack is data plus course-specific functions. It does not read learn
 
 | Module | Input | Output | Invariant |
 | --- | --- | --- | --- |
-| `session.ts` | Learner state and pack | Current or next lesson | A finished lesson stays on screen until the learner continues. The next calendar day opens the next unfinished lesson. |
-| `scheduler.ts` | Bank, attempts, lesson number, unit count | Session items | Unseen items come first. A correctly answered item is not repeated while unseen items remain. Mistake repeats are capped at `floor(lessonSize * 0.10)`. |
+| `session.ts` | Learner state and pack | Current or next lesson | A finished lesson stays on screen until the learner continues. The next calendar day opens the next unfinished lesson. When no unseen or unresolved items remain, the course stays complete instead of opening another lesson. |
+| `scheduler.ts` | Bank, attempts, lesson number, unit count | Session items | Normal lessons use only unseen items and unresolved mistakes. A correctly answered item is retired. Mistake repeats are capped at `floor(lessonSize * 0.10)` while unseen items remain. A short lesson is served as-is. |
 | `shuffle.ts` | Options and seed | Stable order | The same seed always yields the same order. The correct answer is not fixed in the first slot. |
 | `curriculum.ts` | Units, lessons per unit, bank | Current unit and sorted bank | Lesson 1 starts unit 1. Later lessons stay inside the mapped unit when unseen items remain. |
 | `audio.ts` | Pack, exercise, answered flag | `{ text, lang }` | `lang` is always `pack.speechLocale`. A blank is spoken with a pause before the answer and as the filled sentence after it. |
@@ -254,7 +255,7 @@ The practice model is spaced review of unresolved mistakes, plus topic boosts af
 | `github.ts` | Read and write `data/users/<lookupId>.enc.json` | Lookup id is the first 24 hex characters of SHA-256 of the trimmed lowercase email. |
 | `sync.ts` | Save after a lesson or on request | Token order is override, then profile `syncToken`, then the local token key. |
 | `speech.ts` | Speak a line | The caller supplies the locale. Missing speech synthesis returns `unavailable`. |
-| `public/sw.js` | Cache the flat app shell | Cache name `imparare-a-tavola-v9`. Navigation prefers the network, then the cache. |
+| `public/sw.js` | Cache the flat app shell | Cache name `imparare-a-tavola-v11`. Navigation prefers the network, then the cache. |
 
 Plaintext progress and the password are not written to `localStorage`. The encrypted cache key is `imparare-enc-<lookupId>`.
 
@@ -308,5 +309,5 @@ Results:
 - The boundary test scans `src/engine`, `src/services`, and `src/ui` and finds no `it-IT`, Italian product strings, unit titles, culinary ranks, or sampled Italian item ids.
 - A legacy payload with no `courseId` normalizes to `it-a1` and keeps its attempts and weights.
 - The published legacy envelope is a valid `imparare-a-tavola-enc-v1` file. A wrong password is rejected. The live file was not decrypted because the account password is not available here.
-- Production build emitted a flat `dist/index.html` and `dist/sw.js` with cache `imparare-a-tavola-v9`.
+- Production build emitted a flat `dist/index.html` and `dist/sw.js` with cache `imparare-a-tavola-v11`.
 - Playwright smoke tests passed on desktop 1280×800 and mobile 390×844 under `/imparare-a-tavola/`: sign-in, Progress, shuffled choices, Hear it, Finish lesson, automatic save, and continue to the next lesson.
