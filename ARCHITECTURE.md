@@ -1,41 +1,37 @@
-# Imparare a Tavola architecture
+# Course Foundry architecture
 
-## 1. Executive summary and refactoring report
+## 1. Executive summary
 
-Imparare a Tavola is a private daily practice app. The default course, `it-a1`, teaches beginner Italian through food, markets, and the trattoria. This refactor separates teaching content, the learning engine, learner data and background sync, and the user interface so another language or CEFR level can be added as a course pack.
+**Course Foundry** is the shared learning platform: React UI shell, course-pack registry, learning engine, encrypted learner profiles, and GitHub Contents API sync. **Imparare a Tavola** is the themed Italian A1 front-end and the default course pack `it-a1`. Other languages or CEFR levels can be added as packs without renaming the platform.
 
-### What the audit found
+This document describes the verified implementation after the Phase 0–2B hardening pass: safe profile loading, conflict-aware sync, credential isolation, a reversible data contract, and durable pending uploads. Course content, scheduling, and a second production pack are out of scope here.
 
-Italian course material and product copy were mixed into modules that should have been language-agnostic:
+### Platform versus course
 
-- The exercise bank, eight CEFR A1 units, placement questions, culinary ranks, milestones, and badges lived under `src/engine/`.
-- Hear-it rules, including `it-IT`, Italian gloss detection, and the `Dov'è` elision, lived in the engine audio helper.
-- The scheduler, placement scorer, weekly report, storage validator, and lesson-pack parser imported Italian category ids (`ingredients`, `grammar`, `phrases`) and Italian topic ids directly.
-- The React screens hardcoded the product title, “CEFR A1”, Italian notebook copy, culinary titles, and the speech locale `it-IT`.
-- Crypto, GitHub sync, and speech sat beside the engine, so a content change and a storage change touched the same layer.
-- Encrypted profiles had no `courseId`. A missing course had to keep loading as the Italian A1 course.
-
-### What changed
-
-- `src/courses/types.ts` defines the `CoursePack` contract.
-- `src/courses/it-a1/` holds every Italian teaching item, unit, placement question, audio rule, rank, badge, and Italian-specific sentence.
-- `src/courses/registry.ts` lists packs and resolves a pack by `courseId`, defaulting to `it-a1`.
-- `src/engine/` now schedules lessons, shuffles options, resolves speech, scores placement, and builds progress from a `CoursePack` plus learner state.
-- `src/services/` owns the encrypted profile codec, local cache, GitHub Contents API sync, and the Web Speech adapter.
-- `src/ui/` renders the active pack. Screens no longer branch on Italian strings.
-- The service worker cache is `imparare-a-tavola-v11`.
+| Name | Role |
+| --- | --- |
+| Course Foundry | Platform, services, engine, hosting model, and architecture |
+| Imparare a Tavola | Italian A1 course pack, product title, and GitHub Pages front-end |
+| `it-a1` | Default course id for recognized legacy payloads with no `courseId` |
 
 ### What stayed backward-compatible
 
-- The default course is still `it-a1`. Sign-in, sequential lessons, the 2×2 choice grid, stable shuffled options, Hear it, Finish lesson, automatic save, Progress, the Friday report, and Profile behave as before for that course.
-- Encrypted profiles still use `imparare-a-tavola-enc-v1`, PBKDF2-SHA256 with 310,000 iterations, and AES-256-GCM.
-- A payload with no `courseId` normalizes to `it-a1`. Attempts, weights, lesson counts, and `syncToken` are preserved.
-- Login still decrypts the local cache and the remote file, keeps the payload with more progress, and inherits a remote `syncToken` when the chosen copy has none.
-- The GitHub token remains in `localStorage["tavola-gh-token"]` unless it is stored only inside the encrypted `syncToken` field.
-- Legacy plaintext `tavola-v1` import still works.
-- `index.html` and the web manifest still show the default course title on first paint. After boot, the document title follows the active pack.
+- Encrypted profiles still use envelope `imparare-a-tavola-enc-v1`, PBKDF2-SHA256 with 310,000 iterations, and AES-256-GCM.
+- `scripts/provision-user.mjs` still creates and verifies that envelope. External decryptors that understand the current envelope continue to work.
+- A payload with no `courseId` is a recognized legacy Italian profile and opens as `it-a1`. Attempts, weights, lesson counts, and `syncToken` are preserved.
+- Learner schema version `4` is current. Schema `3` and `scripts/provision-user.mjs` still open. Envelope format, learner schema, and course content versions are independent. Schema 4 stores an active `courseId` plus a `courses` map.
+- The deployment model stays static GitHub Pages plus the GitHub Contents API. No new backend server was added.
 
-The published file `data/users/0e45ee3f8fef661a295ebad2.enc.json` was fetched and checked as an `imparare-a-tavola-enc-v1` envelope: PBKDF2-SHA256, 310000 iterations, AES-256-GCM, `updatedAt` `2026-12-20T02:37:44.170Z`. The account password is not in the repository or the environment, so that ciphertext was not decrypted in this pass. The same codec rejects a wrong password, and a constructed legacy payload without `courseId` loads as `it-a1` with its attempts intact. A newly sealed profile also round-trips through the provision script.
+### Hardening outcomes
+
+- Unknown packs, malformed course ids, and future schemas are not rewritten as Italian. The original encrypted bytes are kept, remote overwrite is suppressed, and the learner sees a recovery path.
+- Sign-in distinguishes invalid credentials, a missing profile, a damaged envelope, a network failure, and an unsupported profile.
+- Saves are serialized per profile, PUT with the last common SHA, and reconcile on 409 instead of attaching a fresh SHA to a stale snapshot.
+- New attempts receive immutable unique ids. Distinct attempts merge; unsafe divergence keeps both encrypted copies.
+- Browser tokens are scoped to a lookup id so a second account on the same browser does not inherit the first account’s credential.
+- Pending uploads persist as encrypted envelopes, resume after restart, retry a bounded number of times, and cannot mark newer work synchronized when an older upload finishes late.
+
+The published file `data/users/0e45ee3f8fef661a295ebad2.enc.json` remains an `imparare-a-tavola-enc-v1` envelope. This pass did not decrypt live learner data. Assessment used synthetic fixtures only.
 
 ## 2. Project architecture diagram
 
@@ -45,6 +41,7 @@ flowchart TB
     Login[Login]
     App[App shell]
     Progress[Progress / Report / Profile]
+    Recovery[Recovery and conflict]
   end
 
   subgraph engine [Learning engine]
@@ -59,17 +56,20 @@ flowchart TB
 
   subgraph courses [Course registry and packs]
     Registry[Course registry]
-    ItA1[it-a1 pack]
+    ItA1[it-a1 pack / Imparare a Tavola]
     Other[Future pack]
   end
 
   subgraph services [Data, crypto, sync, speech, offline]
+    Profile[Inspect and migrate profile]
     Storage[Normalize and local cache]
     Crypto[PBKDF2 + AES-GCM]
     Auth[Sign-in merge]
+    Merge[Per-field reconcile]
     GitHub[GitHub Contents API]
+    Pending[Pending upload store]
     Speech[Web Speech adapter]
-    SW[Service worker v9]
+    SW[Service worker v12]
   end
 
   Login --> Auth
@@ -77,6 +77,7 @@ flowchart TB
   App --> Placement
   App --> Weekly
   Progress --> Journey
+  Recovery --> Auth
   Session --> Scheduler
   Session --> Registry
   Scheduler --> Shuffle
@@ -89,8 +90,11 @@ flowchart TB
   Registry --> Other
   Auth --> Crypto
   Auth --> GitHub
-  Auth --> Storage
+  Auth --> Profile
+  Auth --> Merge
+  Profile --> Storage
   App --> Crypto
+  App --> Pending
   App --> GitHub
   App --> SW
 ```
@@ -109,21 +113,27 @@ sequenceDiagram
 
   Learner->>UI: Email and password
   UI->>Auth: signIn
-  Auth->>Remote: GET lookupId.enc.json
+  Auth->>Remote: GET lookupId.enc.json and SHA
   Auth->>Local: Read imparare-enc-lookupId
   Auth->>Crypto: Decrypt both copies
-  Auth->>Auth: Keep the copy with more progress
-  Auth->>Auth: Inherit remote syncToken if needed
-  Auth->>Crypto: Re-encrypt chosen state
-  Auth->>Local: Write encrypted cache
-  Auth->>Engine: withCurrentLesson
-  Engine-->>UI: Active course and lesson
+  Auth->>Auth: Inspect course and schema
+  alt unsupported profile
+    Auth->>Local: Keep original encrypted bytes
+    Auth-->>UI: Recovery path, no PUT
+  else readable copies
+    Auth->>Auth: Merge distinct attempts or keep both copies
+    Auth->>Crypto: Re-encrypt only a validated result
+    Auth->>Local: Write encrypted cache
+    Auth->>Engine: withCurrentLesson
+    Engine-->>UI: Active course and lesson
+  end
   Learner->>UI: Finish lesson
   UI->>Crypto: Encrypt updated state
   UI->>Local: Save encrypted cache
-  UI->>Remote: PUT when a sync token is available
-  Learner->>UI: Save to GitHub
-  UI->>Remote: Manual encrypted save
+  UI->>Remote: PUT with last common SHA
+  alt 409
+    UI->>Remote: Fetch and reconcile
+  end
 ```
 
 ## 3. New project directory structure
@@ -133,53 +143,34 @@ sequenceDiagram
 ├── ARCHITECTURE.md              This document
 ├── index.html                   First-paint shell for the default course
 ├── public/
-│   ├── sw.js                    Offline cache, imparare-a-tavola-v11
+│   ├── sw.js                    Offline cache, imparare-a-tavola-v12
 │   ├── manifest.webmanifest
 │   ├── favicon.svg
 │   └── icon.svg
 ├── scripts/
-│   └── provision-user.mjs       Creates or updates an encrypted profile
+│   ├── provision-user.mjs       Creates or updates an encrypted profile
+│   └── recover-user.mjs         Resets a password or re-keys a backup
+├── docs/
+│   └── COURSE-FOUNDRY-HARDENING-REPORT.md
 ├── src/
 │   ├── main.tsx                 Boots the UI and registers the service worker
 │   ├── types.ts                 Learner state, exercises, placement records
 │   ├── courses/
 │   │   ├── types.ts             CoursePack contract
-│   │   ├── registry.ts          registerCourse, listCourses, resolveCourse
-│   │   └── it-a1/
-│   │       ├── index.ts         Assembles the Italian A1 pack
-│   │       ├── bank.ts          Core lesson items
-│   │       ├── bank-units.ts    Unit-scoped lesson items
-│   │       ├── bank-expand.ts   Extra items so each unit has 36 questions
-│   │       ├── placement-items.ts
-│   │       ├── curriculum.ts    Unit titles and Italian unit assignment
-│   │       ├── categories.ts    Categories, topics, and focus notes
-│   │       ├── audio.ts         Italian Hear-it rules
-│   │       ├── journey.ts       Culinary ranks, milestones, badges
-│   │       ├── copy.ts          Goal, level, and self-level labels
-│   │       └── sample-pack.ts   Sample coach lesson pack
-│   ├── engine/
-│   │   ├── session.ts           Current lesson and next-lesson shift
-│   │   ├── scheduler.ts         Curriculum order, mistake cap, reinforcement
-│   │   ├── shuffle.ts           Seeded Fisher-Yates option order
-│   │   ├── curriculum.ts        Unit lookup and curriculum sort
-│   │   ├── audio.ts             Speech resolver driven by the pack
-│   │   ├── placement.ts         Placement scoring from pack categories
-│   │   ├── mastery.ts           Topic mastery
-│   │   ├── weekly.ts            Weekly report and focus plan
-│   │   ├── journey.ts           Delegates ranks and badges to the pack
-│   │   ├── lessonPack.ts        Validates a coach pack against the course
-│   │   ├── coach.ts             Coach export using pack labels
-│   │   ├── demo.ts              Sample week from the pack demo cycle
-│   │   ├── answers.ts
-│   │   ├── dates.ts
-│   │   └── hash.ts
+│   │   ├── registry.ts          registerCourse, findCourse, resolveCourse
+│   │   └── it-a1/               Imparare a Tavola Italian A1 pack
+│   ├── engine/                  Language-agnostic learning engine
 │   ├── services/
 │   │   ├── crypto.ts            Envelope, PBKDF2-SHA256 310k, AES-256-GCM
 │   │   ├── codec.ts             Base64 and timing-safe compare
-│   │   ├── storage.ts           Normalize, courseId default, backups
-│   │   ├── auth.ts              Local/remote merge and sign-in
+│   │   ├── profile.ts           Safe inspect, legacy default, extras
+│   │   ├── storage.ts           Normalize, backups
+│   │   ├── merge.ts             Attempt union and per-field rules
+│   │   ├── auth.ts              Local/remote inspect and sign-in
+│   │   ├── credentials.ts       Per-lookup GitHub tokens
 │   │   ├── github.ts            Contents API read and write
-│   │   ├── sync.ts              Manual and automatic encrypted save
+│   │   ├── pending.ts           Durable encrypted pending uploads
+│   │   ├── sync.ts              Serialized save, SHA, 409 reconcile
 │   │   └── speech.ts            Web Speech adapter
 │   └── ui/
 │       ├── App.tsx
@@ -187,7 +178,7 @@ sequenceDiagram
 │       ├── progress.tsx
 │       ├── learners.tsx
 │       └── styles.css
-├── tests/                       Unit tests, plugin test, boundary test
+├── tests/                       Unit tests and T01–T08 regression matrix
 │   └── fixtures/legacy-profile.enc.json
 └── e2e/smoke.spec.ts            Desktop and mobile smoke flow
 ```
@@ -196,104 +187,90 @@ sequenceDiagram
 
 ### Course pack layer
 
-**`CoursePack`** is the contract a language course must satisfy.
+**`CoursePack`** is the contract a language course must satisfy. A pack is data plus course-specific functions. It does not read learner storage or call GitHub.
 
-| Field | Role |
-| --- | --- |
-| `id` | Stable course id, such as `it-a1` |
-| `languageCode` | Target language code, such as `it` |
-| `speechLocale` | Speech locale, such as `it-IT` |
-| `targetLanguageName` | Display name of the language being learned |
-| `uiLanguage` | Interface language |
-| `cefrLevel` | Level label |
-| `title`, `subtitle` | Product title and short level label |
-| `units[]` | Ordered units with title and focus |
-| `lessonsPerUnit` | Lessons that belong to one unit |
-| `items[]` | Lesson exercises, already assigned a unit |
-| `placementItems[]`, `placementConfig` | Built-in placement sitting and size limits |
-| `categories[]`, `topics[]` | Course parts, topic labels, and focus notes |
-| `ranks[]`, `milestones[]`, `badges[]` | Progress path metadata |
-| `theme` | Theme and background colors |
-| `copy`, `files`, `levels` | Course-specific sentences, download names, and level labels |
-| `demoCycle` | Sample-week pattern |
-| `sampleLessonPack` | Template a coach can load |
-| `speechFor` | Text to speak before and after an answer |
-| `assignUnit` | Places an imported exercise in a unit |
-| `rankFor`, `milestonesFor`, `badgesFor` | Progress evaluation for this course |
-| `selfLevelLabel` | Labels for the starting-level choices |
+**Registry.** `findCourse(courseId)` returns a registered pack or `null`. `resolveCourse(courseId)` still returns `it-a1` when the id is missing, which keeps the login shell and engine helpers working. Profile loading uses `findCourse` and does **not** treat an unknown id as Italian.
 
-Invariant: a pack is data plus course-specific functions. It does not read learner storage or call GitHub.
-
-**Registry.** `resolveCourse(courseId)` returns the registered pack. A missing or unknown id returns `it-a1`. `registerCourse` adds another pack without changing the engine.
-
-**`it-a1`.** Owns the Italian bank, placement sitting, Hear-it rules, culinary ranks, and Italian copy. Item ids, unit titles, and `it-IT` stay inside this folder.
+**`it-a1`.** Owns the Imparare a Tavola Italian bank, placement sitting, Hear-it rules, culinary ranks, and Italian copy.
 
 ### Learning engine
 
-| Module | Input | Output | Invariant |
-| --- | --- | --- | --- |
-| `session.ts` | Learner state and pack | Current or next lesson | A finished lesson stays on screen until the learner continues. The next calendar day opens the next unfinished lesson. When no unseen or unresolved items remain, the course stays complete instead of opening another lesson. |
-| `scheduler.ts` | Bank, attempts, lesson number, unit count | Session items | Normal lessons use only unseen items and unresolved mistakes. A correctly answered item is retired. Mistake repeats are capped at `floor(lessonSize * 0.10)` while unseen items remain. A short lesson is served as-is. |
-| `shuffle.ts` | Options and seed | Stable order | The same seed always yields the same order. The correct answer is not fixed in the first slot. |
-| `curriculum.ts` | Units, lessons per unit, bank | Current unit and sorted bank | Lesson 1 starts unit 1. Later lessons stay inside the mapped unit when unseen items remain. |
-| `audio.ts` | Pack, exercise, answered flag | `{ text, lang }` | `lang` is always `pack.speechLocale`. A blank is spoken with a pause before the answer and as the filled sentence after it. |
-| `placement.ts` | Pack questions and answers | Placement result and weights | Pillars follow the pack categories. |
-| `mastery.ts` | Recent attempts | Mastery status | Empty history is `fresh`. |
-| `weekly.ts` | Attempts, goal, date, pack | Weekly report | Topic notes come from the pack. |
-| `journey.ts` | Pack and journey input | Rank, milestones, badges | Titles come from the pack evaluator. |
-| `lessonPack.ts` | JSON and pack | Lesson pack or error | Imported ids cannot collide with the course bank. Speech locale is stamped from the pack. |
-
-The practice model is spaced review of unresolved mistakes, plus topic boosts after misses. It is not a separate SM-2 scheduler.
+The engine is unchanged in this pass. Scheduling, retirement, Hear it, placement, weekly report, and journey evaluation still run from a `CoursePack` plus learner state.
 
 ### Data, crypto, and background services
 
 | Module | Responsibility | Invariant |
 | --- | --- | --- |
-| `crypto.ts` | Seal and open profiles | Format `imparare-a-tavola-enc-v1`. New payloads store `courseId`. |
-| `storage.ts` | Normalize saved state | Missing `courseId` becomes `it-a1`. Unknown category ids are dropped. |
-| `auth.ts` | Sign-in merge | The copy with more attempts or completed lessons wins. A missing local token is filled from the remote payload. |
-| `github.ts` | Read and write `data/users/<lookupId>.enc.json` | Lookup id is the first 24 hex characters of SHA-256 of the trimmed lowercase email. |
-| `sync.ts` | Save after a lesson or on request | Token order is override, then profile `syncToken`, then the local token key. |
-| `speech.ts` | Speak a line | The caller supplies the locale. Missing speech synthesis returns `unavailable`. |
-| `public/sw.js` | Cache the flat app shell | Cache name `imparare-a-tavola-v11`. Navigation prefers the network, then the cache. |
+| `crypto.ts` | Seal and open profiles | Envelope `imparare-a-tavola-enc-v1` is unchanged. Opening inspects the payload before normalizing. |
+| `profile.ts` | Interpret decrypted payloads | Missing `courseId` is legacy `it-a1`. Malformed ids, unknown packs, and schema `> 4` fail closed. Unknown top-level fields are preserved in extras. |
+| `storage.ts` | Normalize saved state | Known fields are clamped. `historyEpoch` records resets. Active course progress is mirrored at the top level and stored in `courses`. |
+| `courseProgress.ts` | Switch the active course | Snapshots the current course, then restores the target course’s attempts, placement, lesson position, and weights. |
+| `recovery.ts` | Password, token, and backup recovery | Re-encrypts after keeping the previous encrypted bytes. |
+| `merge.ts` | Combine two readable states | Distinct attempt ids union. Conflicting answers, settings, placement, sessions, or resets surface a conflict. Credentials are never merged as history. |
+| `auth.ts` | Sign-in | Distinguishes invalid password, absent profile, network failure, damaged envelope, and unsupported profile. Does not overwrite an unsupported remote file. |
+| `credentials.ts` | Browser tokens | Tokens are stored per lookup id. A legacy `tavola-gh-token` is reused only for the bound owner. |
+| `github.ts` | Read and write `data/users/<lookupId>.enc.json` | PUT uses the caller’s base SHA. 409/422 is a conflict, not a cue to fetch a fresh SHA for the same stale body. |
+| `pending.ts` | Persist unfinished uploads | Stores the encrypted envelope, generation, and base SHA. No password or token is written in plaintext. |
+| `sync.ts` | Manual and automatic save | One queue per lookup id. Bounded retries. A late older upload cannot clear a newer generation. |
+| `public/sw.js` | Cache the flat app shell | Cache name `imparare-a-tavola-v12`. The earlier architecture diagram that said v9 was wrong. Navigation prefers the network, then the cache. |
 
-Plaintext progress and the password are not written to `localStorage`. The encrypted cache key is `imparare-enc-<lookupId>`.
+Plaintext progress and the password are not written to `localStorage`. The encrypted cache key is `imparare-enc-<lookupId>`. A recovery copy, when needed, is `imparare-enc-recovery-<lookupId>`.
 
-### UI
+### Compatibility policy
 
-The UI reads `resolveCourse(state.courseId)` and passes that pack into each screen. Brand, goal text, unit titles, ranks, badges, category labels, Hear it, and download names all come from the pack. The warm layout, 2×2 choices, mobile tab bar, Progress, Report, Profile, and Finish lesson auto-save are unchanged for `it-a1`.
+- Envelope version, learner schema version, and course content version move independently.
+- Recognized legacy payloads with no course id migrate to schema 4 / `it-a1` after an encrypted recovery copy is stored. The active course is also written into `courses["it-a1"]`.
+- Migration is idempotent: opening the migrated profile again does not duplicate attempts.
+- Unknown categories on a recognized pack stay in extras as `unrecognizedAttempts` so a later pack or recovery tool can restore them.
+- Older writers that drop new fields are mitigated by merging on SHA conflict and by keeping recovery copies. A cached old app can still write a narrower payload; the next current client reconciles rather than blindly replacing.
+
+### Sync and conflict rules
+
+- Attempts: union by immutable id. The same id with a different answer is a conflict. Legacy ids are kept; they are not re-issued, which avoids double-counting.
+- Preferences: if both sides changed settings differently, conflict.
+- Placement: the later `at` wins when only one sitting is newer; otherwise conflict.
+- In-progress lesson: keep the session with more recorded answers when day and lesson match; otherwise conflict.
+- Reset: a higher `historyEpoch` wins and does not resurrect cleared attempts from a stale device.
+- Credentials stay on the signed-in vault and are not merged from the other copy as learning history.
+
+### UI sync states
+
+The shell can show saved locally, pending upload, synchronized, conflict, failed local save, and failed upload. A failed `localStorage` write stays visible.
+
+### Credentials and recovery
+
+Clean-device sign-in fetches the encrypted profile from the published `./data/users/<lookupId>.enc.json` path or the Contents API, then decrypts with the learner password. The write token may live in the encrypted `syncToken` field. Token expiry surfaces as a GitHub auth error and leaves the local encrypted cache in place.
+
+### Recovery and password reset
+
+Existing learners can recover without losing lesson position:
+
+- **Password change.** A signed-in learner enters the current password, a new password, and confirmation on Profile. Course Foundry first stores a local recovery copy of the previous encrypted bytes, re-encrypts the same progress and `syncToken` with the new password, updates the local cache, and syncs or queues the upload.
+- **Sync token rotation.** Profile can replace or clear the per-account token. The token is re-encrypted inside the profile and written only to that lookup id’s local store.
+- **Backup restore.** The login screen can restore a downloaded JSON backup with email, a new password, and an optional sync token. New backups include lesson number, completed lessons, history, and session so the learner resumes the same plan. Older backups without those fields still restore attempts and profile.
+- **CLI.** `scripts/recover-user.mjs --reset-password` re-keys an existing `.enc.json` with the old and new passwords. `--from-backup` builds a compatible envelope from plaintext backup JSON. The app migrates that file to schema 4 on the next open. The script verifies the new envelope and never prints passwords or tokens.
+
+A forgotten password still cannot be recovered from ciphertext alone. Recovery needs the current password, a backup, or the coach CLI with the old password.
+
+This remains a private single-owner / small trusted deployment. Learners who share a GitHub token can still write the same data repository; repository separation would limit application-code exposure, not per-learner isolation. Independent learner isolation would need per-user storage or a small ownership service, which is a later product decision.
 
 ## 5. How to add a new language
 
 Example: Spanish A1, course id `es-a1`.
 
-1. Create `src/courses/es-a1/` with the same kind of modules as `it-a1`: items, units, placement, categories, speech rules, ranks, and copy.
-2. Export a `CoursePack` from `src/courses/es-a1/index.ts`. Required metadata:
-   - `id: "es-a1"`
-   - `languageCode: "es"`
-   - `speechLocale: "es-ES"`
-   - `targetLanguageName`, `uiLanguage`, `cefrLevel`, `title`, `subtitle`
-   - `units`, `lessonsPerUnit`, `items`, `placementItems`, `placementConfig`
-   - `categories`, `topics`, `ranks`, `milestones`, `badges`, `theme`, `copy`
-3. Give every item a `unit` and `seq`, or implement `assignUnit` so imported coach items receive them.
-4. Implement `speechFor(exercise, answered)` for that language. The engine will speak the result with `speechLocale`.
-5. Implement `rankFor`, `milestonesFor`, and `badgesFor` for that course’s progress path.
-6. Register the pack once at startup, next to the default pack:
+1. Create `src/courses/es-a1/` with the same kind of modules as `it-a1`.
+2. Export a `CoursePack` from `src/courses/es-a1/index.ts`.
+3. Give every item a `unit` and `seq`, or implement `assignUnit`.
+4. Implement `speechFor`, `rankFor`, `milestonesFor`, and `badgesFor`.
+5. Register the pack once at startup.
+6. Point a learner at the new course by storing `courseId: "es-a1"`. Profiles without a `courseId` continue to open `it-a1`. An unregistered id is refused until that pack is installed.
+7. After the pack is registered, Profile can switch courses. Each course keeps its own attempts, placement, lesson position, weights, and derived achievements.
 
-```ts
-import { esA1 } from "./es-a1";
-registerCourse(esA1);
-```
-
-7. Point a learner at the new course by storing `courseId: "es-a1"` in that learner’s encrypted profile. Profiles without a `courseId` continue to open `it-a1`.
-
-No engine, service, or UI file needs a Spanish branch. The plugin test already registers a mock `es-a1` pack and runs it through the scheduler, option shuffle, speech resolver, weekly report, and encrypted serializer.
-
-A second CEFR level of the same language is another pack, for example `it-a2`, with its own units, items, and ranks.
+The `CoursePack` boundary stays in place. Production still registers only `it-a1` until a real second pack is added. T09 uses synthetic `it-a2` and `es-a1` fixtures.
 
 ## 6. Verification summary
 
-Commands run in this refactor:
+Commands:
 
 ```bash
 npx tsc --noEmit
@@ -302,12 +279,13 @@ npm run build
 PLAYWRIGHT_BASE_URL=http://127.0.0.1:4173/imparare-a-tavola/ npx playwright test
 ```
 
-Results:
+Expected coverage:
 
-- Typecheck passed.
-- Unit tests: 14 files, 45 tests passed. That includes the earlier lesson, audio, shuffle, crypto, sync, placement, journey, and curriculum coverage, plus the `es-a1` plugin test and the boundary test.
-- The boundary test scans `src/engine`, `src/services`, and `src/ui` and finds no `it-IT`, Italian product strings, unit titles, culinary ranks, or sampled Italian item ids.
-- A legacy payload with no `courseId` normalizes to `it-a1` and keeps its attempts and weights.
-- The published legacy envelope is a valid `imparare-a-tavola-enc-v1` file. A wrong password is rejected. The live file was not decrypted because the account password is not available here.
-- Production build emitted a flat `dist/index.html` and `dist/sw.js` with cache `imparare-a-tavola-v11`.
-- Playwright smoke tests passed on desktop 1280×800 and mobile 390×844 under `/imparare-a-tavola/`: sign-in, Progress, shuffled choices, Hear it, Finish lesson, automatic save, and continue to the next lesson.
+- Typecheck passes.
+- Unit tests include the earlier lesson, audio, shuffle, crypto, sync, placement, journey, and curriculum coverage, plus the `es-a1` plugin test, the boundary test, the T01–T08 regression matrix, T09 multi-course tests, and recovery tests.
+- A legacy payload with no `courseId` opens as `it-a1` and keeps its attempts.
+- An unknown pack or future schema leaves the original encrypted bytes in place and does not PUT.
+- Production build emits a flat `dist/index.html` and `dist/sw.js` with cache `imparare-a-tavola-v12`.
+- Playwright smoke tests cover desktop 1280×800 and mobile 390×844 under `/imparare-a-tavola/`.
+
+Live GitHub Pages publish, live token rotation, and real learner files were not part of this pass.
