@@ -1,4 +1,5 @@
-const CACHE = "imparare-a-tavola-v12";
+const CACHE = "imparare-a-tavola-v13-5";
+const CACHE_PREFIX = "imparare-a-tavola-";
 const FILES = ["./", "./index.html", "./favicon.svg", "./icon.svg", "./manifest.webmanifest", "./sw.js"];
 
 self.addEventListener("install", (event) => {
@@ -10,7 +11,9 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key))))
+      .then((keys) =>
+        Promise.all(keys.filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE).map((key) => caches.delete(key))),
+      )
       .then(() => self.clients.claim()),
   );
 });
