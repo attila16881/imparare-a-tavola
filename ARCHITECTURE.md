@@ -4,7 +4,7 @@
 
 **Course Foundry** is the shared learning platform: React UI shell, course-pack registry, learning engine, encrypted learner profiles, and GitHub Contents API sync. **Imparare a Tavola** is the themed Italian A1 front-end and the default course pack `it-a1`. Other languages or CEFR levels can be added as packs without renaming the platform.
 
-This document describes the verified implementation after the Phase 0–2B hardening pass and the v13 through v13.6 reliability releases: safe profile loading, conflict-aware sync, credential isolation, a reversible data contract, durable pending uploads, write blocks on unreadable or disputed remotes, and coherent backup snapshots. Course content, scheduling, accent-hint grading, and a second production pack stay on the current `it-a1` v1.1.0 baseline. Those learning-policy changes belong to Phase 4 and are not part of this reliability work.
+This document describes the verified implementation after the Phase 0–2B hardening pass, the v13 through v13.6 reliability releases, and the `it-a1` v2.0.0 course extension. Safe profile loading, conflict-aware sync, credential isolation, a reversible data contract, durable pending uploads, write blocks on unreadable or disputed remotes, and coherent backup snapshots stay in place. Course content is now the 12-unit / 432-item `it-a1` v2.0.0 pack. Accent-hint grading is unchanged.
 
 ### Platform versus course
 
@@ -69,7 +69,7 @@ flowchart TB
     GitHub[GitHub Contents API]
     Pending[Pending upload store]
     Speech[Web Speech adapter]
-    SW[Service worker v13]
+    SW[Service worker v14]
   end
 
   Login --> Auth
@@ -143,7 +143,7 @@ sequenceDiagram
 ├── ARCHITECTURE.md              This document
 ├── index.html                   First-paint shell for the default course
 ├── public/
-│   ├── sw.js                    Offline cache, imparare-a-tavola-v13-6
+│   ├── sw.js                    Offline cache, imparare-a-tavola-v14-0
 │   ├── manifest.webmanifest
 │   ├── favicon.svg
 │   └── icon.svg
@@ -196,7 +196,7 @@ sequenceDiagram
 
 ### Learning engine
 
-The engine is unchanged in this pass. Scheduling, retirement, Hear it, placement, weekly report, and journey evaluation still run from a `CoursePack` plus learner state.
+Scheduling, retirement, Hear it, placement, weekly report, and journey evaluation still run from a `CoursePack` plus learner state. Unit selection is content-based: the current unit is the earliest unit that still has unseen items, or else the earliest unit with unresolved mistakes. Lesson-count formulas such as `floor((lessonNumber - 1) / 3) + 1` are not used for the Today unit label or the Progress roadmap.
 
 ### Data, crypto, and background services
 
@@ -213,7 +213,7 @@ The engine is unchanged in this pass. Scheduling, retirement, Hear it, placement
 | `github.ts` | Read and write `data/users/<lookupId>.enc.json` | PUT uses the caller’s base SHA. 409/422 is a conflict, not a cue to fetch a fresh SHA for the same stale body. |
 | `pending.ts` | Persist unfinished uploads and write blocks | Stores the encrypted envelope, generation, observed SHA, accepted common SHA, and a durable per-account write block. No password or token is written in plaintext. |
 | `sync.ts` | Manual and automatic save | One queue per lookup id. Bounded retries. A write block prevents PUT. Resume after retry exhaustion starts a new bounded cycle. A late older upload cannot clear a newer generation. |
-| `public/sw.js` | Cache the flat app shell | Cache name `imparare-a-tavola-v13-6`. Activate deletes only caches whose names start with `imparare-a-tavola-`. Navigation prefers the network, then the cache. |
+| `public/sw.js` | Cache the flat app shell | Cache name `imparare-a-tavola-v14-0`. Activate deletes only caches whose names start with `imparare-a-tavola-`. Navigation prefers the network, then the cache. |
 
 Plaintext progress and the password are not written to `localStorage`. The encrypted cache key is `imparare-enc-<lookupId>`. A recovery copy, when needed, is `imparare-enc-recovery-<lookupId>`.
 
@@ -287,7 +287,7 @@ Expected coverage:
 - Unit tests include the earlier lesson, audio, shuffle, crypto, sync, placement, journey, and curriculum coverage, plus the `es-a1` plugin test, the boundary test, the T01–T08 regression matrix, T09 multi-course tests, and recovery tests.
 - A recognized legacy payload with no `courseId` opens as `it-a1` and keeps its attempts. Schema 4 with a missing `courseId` is refused.
 - An unknown pack or future schema leaves the original encrypted bytes in place and does not PUT.
-- Production build emits a flat `dist/index.html` and `dist/sw.js` with cache `imparare-a-tavola-v13-6`.
+- Production build emits a flat `dist/index.html` and `dist/sw.js` with cache `imparare-a-tavola-v14-0`.
 - Playwright smoke tests cover desktop 1280×800 and mobile 390×844 under `/imparare-a-tavola/`.
 
 Live GitHub Pages publish, live token rotation, and real learner files were not part of this pass.
@@ -320,3 +320,15 @@ Write path invariants added in v13:
 - An explicit browser credential override is preferred over the embedded profile credential and is never copied into the encrypted profile.
 - A settings choice is bound to the ordered encrypted pair that was displayed. If that pair changes before the task starts, the write is refused and the learner is asked to review again.
 - Conflict resolution errors appear next to the conflict action buttons as well as in the sync status banner.
+
+## 8. it-a1 v2.0.0 course extension
+
+The production pack is `it-a1` version `2.0.0`: 12 units, 36 lessons, 22 skills, 432 lesson items, and 12 placement items. Units 9–12 add 144 items and four skills: `gr-possessives`, `gr-reflexives`, `ph-people-life`, and `ph-travel-places`. Eight Unit 1–7 items changed from choice to typed translation. Placement items `diag-6` and `diag-11` now measure possessives and reflexives. Pack validation checks structural integrity (unique ids, registered skills, named units, accepted answers) and does not hard-code 288 items or 8 units. Custom lesson-pack exercises may use any unit in the active pack.
+
+An existing learner who finished 34 lessons of the v1.1.0 pack keeps every attempt, `completedLessons` value, and `lessonHistory` row. Schema version, `historyEpoch`, and the `imparare-a-tavola-enc-v1` envelope are unchanged. If that learner still has unseen Unit 7 items, Lesson 35 stays in Unit 7. Units 9–11 stay **Up next** until their items are actually seen. After Units 7 and 8 are covered, later lessons advance through Units 9, 10, 11, and 12 in order.
+
+The Progress roadmap marks a unit **Completed** only when every item in that unit has been seen and no unresolved mistake remains. **In progress** means the unit is current or already started. **Up next** means the unit has no coverage yet.
+
+**Practice / Re-run unit** on the roadmap starts a side sitting for that unit. The sitting prefers rewritten typed-translation items, then unresolved mistakes, then the rest of the unit. Answers append to `attempts`. The sitting does not increment `completedLessons` or rewrite `lessonHistory`. Leaving practice rebuilds the main lesson from remaining content. Sync merge keeps the main lesson session when the other copy is a unit-practice sitting, because practice answers are already in the attempt union.
+
+This pass does not publish GitHub Pages.
