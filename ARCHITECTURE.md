@@ -4,7 +4,7 @@
 
 **Course Foundry** is the shared learning platform: React UI shell, course-pack registry, learning engine, encrypted learner profiles, and GitHub Contents API sync. **Imparare a Tavola** is the themed Italian A1 front-end and the default course pack `it-a1`. Other languages or CEFR levels can be added as packs without renaming the platform.
 
-This document describes the verified implementation after the Phase 0–2B hardening pass: safe profile loading, conflict-aware sync, credential isolation, a reversible data contract, and durable pending uploads. Course content, scheduling, and a second production pack are out of scope here.
+This document describes the verified implementation after the Phase 0–2B hardening pass and the v13 through v13.5 reliability releases: safe profile loading, conflict-aware sync, credential isolation, a reversible data contract, durable pending uploads, write blocks on unreadable or disputed remotes, and coherent backup snapshots. Course content, scheduling, accent-hint grading, and a second production pack stay on the current `it-a1` v1.1.0 baseline. Those learning-policy changes belong to Phase 4 and are not part of this reliability work.
 
 ### Platform versus course
 
@@ -18,7 +18,7 @@ This document describes the verified implementation after the Phase 0–2B harde
 
 - Encrypted profiles still use envelope `imparare-a-tavola-enc-v1`, PBKDF2-SHA256 with 310,000 iterations, and AES-256-GCM.
 - `scripts/provision-user.mjs` still creates and verifies that envelope. External decryptors that understand the current envelope continue to work.
-- A payload with no `courseId` is a recognized legacy Italian profile and opens as `it-a1`. Attempts, weights, lesson counts, and `syncToken` are preserved.
+- A payload with no `courseId` opens as `it-a1` only when it is a recognized legacy input: the schema is absent or older than 4. Schema 4 with a missing or null `courseId` fails closed. Attempts, weights, lesson counts, and `syncToken` are preserved on recognized legacy payloads.
 - Learner schema version `4` is current. Schema `3` and `scripts/provision-user.mjs` still open. Envelope format, learner schema, and course content versions are independent. Schema 4 stores an active `courseId` plus a `courses` map.
 - The deployment model stays static GitHub Pages plus the GitHub Contents API. No new backend server was added.
 
@@ -31,7 +31,7 @@ This document describes the verified implementation after the Phase 0–2B harde
 - Browser tokens are scoped to a lookup id so a second account on the same browser does not inherit the first account’s credential.
 - Pending uploads persist as encrypted envelopes, resume after restart, retry a bounded number of times, and cannot mark newer work synchronized when an older upload finishes late.
 
-The published file `data/users/0e45ee3f8fef661a295ebad2.enc.json` remains an `imparare-a-tavola-enc-v1` envelope. This pass did not decrypt live learner data. Assessment used synthetic fixtures only.
+Published learner envelopes remain `imparare-a-tavola-enc-v1`. This pass did not decrypt live learner data. Assessment used synthetic fixtures only.
 
 ## 2. Project architecture diagram
 
@@ -69,7 +69,7 @@ flowchart TB
     GitHub[GitHub Contents API]
     Pending[Pending upload store]
     Speech[Web Speech adapter]
-    SW[Service worker v12]
+    SW[Service worker v13]
   end
 
   Login --> Auth
@@ -143,7 +143,7 @@ sequenceDiagram
 ├── ARCHITECTURE.md              This document
 ├── index.html                   First-paint shell for the default course
 ├── public/
-│   ├── sw.js                    Offline cache, imparare-a-tavola-v12
+│   ├── sw.js                    Offline cache, imparare-a-tavola-v13-5
 │   ├── manifest.webmanifest
 │   ├── favicon.svg
 │   └── icon.svg
@@ -151,7 +151,8 @@ sequenceDiagram
 │   ├── provision-user.mjs       Creates or updates an encrypted profile
 │   └── recover-user.mjs         Resets a password or re-keys a backup
 ├── docs/
-│   └── COURSE-FOUNDRY-HARDENING-REPORT.md
+│   ├── COURSE-FOUNDRY-HARDENING-REPORT.md
+│   └── COURSE-FOUNDRY-V13-RELIABILITY-REPORT.md
 ├── src/
 │   ├── main.tsx                 Boots the UI and registers the service worker
 │   ├── types.ts                 Learner state, exercises, placement records
@@ -202,17 +203,17 @@ The engine is unchanged in this pass. Scheduling, retirement, Hear it, placement
 | Module | Responsibility | Invariant |
 | --- | --- | --- |
 | `crypto.ts` | Seal and open profiles | Envelope `imparare-a-tavola-enc-v1` is unchanged. Opening inspects the payload before normalizing. |
-| `profile.ts` | Interpret decrypted payloads | Missing `courseId` is legacy `it-a1`. Malformed ids, unknown packs, and schema `> 4` fail closed. Unknown top-level fields are preserved in extras. |
-| `storage.ts` | Normalize saved state | Known fields are clamped. `historyEpoch` records resets. Active course progress is mirrored at the top level and stored in `courses`. |
+| `profile.ts` | Interpret decrypted payloads | Missing `courseId` is legacy `it-a1` only when the schema is absent or older than 4. Schema 4 with a missing or null `courseId` fails closed. Malformed ids, unknown packs, and schema `> 4` also fail closed. Unknown top-level fields are preserved in extras. |
+| `storage.ts` | Normalize saved state | Known fields are clamped. `historyEpoch` records resets. Export captures the active course once. Restore reconciles top-level and nested copies by reset epoch and attempt ids instead of blindly preferring the nested map. |
 | `courseProgress.ts` | Switch the active course | Snapshots the current course, then restores the target course’s attempts, placement, lesson position, and weights. |
 | `recovery.ts` | Password, token, and backup recovery | Re-encrypts after keeping the previous encrypted bytes. |
 | `merge.ts` | Combine two readable states | Distinct attempt ids union. Conflicting answers, settings, placement, sessions, or resets surface a conflict. Credentials are never merged as history. |
-| `auth.ts` | Sign-in | Distinguishes invalid password, absent profile, network failure, damaged envelope, and unsupported profile. Does not overwrite an unsupported remote file. |
-| `credentials.ts` | Browser tokens | Tokens are stored per lookup id. A legacy `tavola-gh-token` is reused only for the bound owner. |
+| `auth.ts` | Sign-in | Distinguishes invalid password, absent profile, network failure, damaged envelope, and unsupported profile. A remote that fails to open is not treated as empty. Observed SHA is stored separately from the last accepted common SHA. |
+| `credentials.ts` | Browser tokens | Tokens are stored per lookup id. An explicit browser override is marked per learner and preferred over the embedded profile credential. An unbound legacy `tavola-gh-token` is not returned for another lookup, and scoped writes do not mirror a global plaintext copy. |
 | `github.ts` | Read and write `data/users/<lookupId>.enc.json` | PUT uses the caller’s base SHA. 409/422 is a conflict, not a cue to fetch a fresh SHA for the same stale body. |
-| `pending.ts` | Persist unfinished uploads | Stores the encrypted envelope, generation, and base SHA. No password or token is written in plaintext. |
-| `sync.ts` | Manual and automatic save | One queue per lookup id. Bounded retries. A late older upload cannot clear a newer generation. |
-| `public/sw.js` | Cache the flat app shell | Cache name `imparare-a-tavola-v12`. The earlier architecture diagram that said v9 was wrong. Navigation prefers the network, then the cache. |
+| `pending.ts` | Persist unfinished uploads and write blocks | Stores the encrypted envelope, generation, observed SHA, accepted common SHA, and a durable per-account write block. No password or token is written in plaintext. |
+| `sync.ts` | Manual and automatic save | One queue per lookup id. Bounded retries. A write block prevents PUT. Resume after retry exhaustion starts a new bounded cycle. A late older upload cannot clear a newer generation. |
+| `public/sw.js` | Cache the flat app shell | Cache name `imparare-a-tavola-v13-5`. Activate deletes only caches whose names start with `imparare-a-tavola-`. Navigation prefers the network, then the cache. |
 
 Plaintext progress and the password are not written to `localStorage`. The encrypted cache key is `imparare-enc-<lookupId>`. A recovery copy, when needed, is `imparare-enc-recovery-<lookupId>`.
 
@@ -226,8 +227,9 @@ Plaintext progress and the password are not written to `localStorage`. The encry
 
 ### Sync and conflict rules
 
-- Attempts: union by immutable id. The same id with a different answer is a conflict. Legacy ids are kept; they are not re-issued, which avoids double-counting.
-- Preferences: if both sides changed settings differently, conflict.
+- Attempts: union by immutable id. The same id with a different answer or timestamp is a conflict. Legacy ids are kept; they are not re-issued, which avoids double-counting.
+- Preferences: if the two profiles differ, conflict. A settings-only edit is not dropped because the other branch added attempts.
+- Lesson history: union by lesson number, day, completion time, and score so both merge orders keep the same records.
 - Placement: the later `at` wins when only one sitting is newer; otherwise conflict.
 - In-progress lesson: keep the session with more recorded answers when day and lesson match; otherwise conflict.
 - Reset: a higher `historyEpoch` wins and does not resurrect cleared attempts from a stale device.
@@ -235,7 +237,7 @@ Plaintext progress and the password are not written to `localStorage`. The encry
 
 ### UI sync states
 
-The shell can show saved locally, pending upload, synchronized, conflict, failed local save, and failed upload. A failed `localStorage` write stays visible.
+The shell can show saved locally, pending upload, synchronized, conflict, failed local save, and failed upload. A failed upload is labeled as saved locally with a failed upload, not “Saved automatically”. Retry is available after the bounded reconnect cycle. A failed `localStorage` write stays visible. Late save acknowledgements confirm only the revision that was sent and do not replace newer lesson state.
 
 ### Credentials and recovery
 
@@ -263,7 +265,7 @@ Example: Spanish A1, course id `es-a1`.
 3. Give every item a `unit` and `seq`, or implement `assignUnit`.
 4. Implement `speechFor`, `rankFor`, `milestonesFor`, and `badgesFor`.
 5. Register the pack once at startup.
-6. Point a learner at the new course by storing `courseId: "es-a1"`. Profiles without a `courseId` continue to open `it-a1`. An unregistered id is refused until that pack is installed.
+6. Point a learner at the new course by storing `courseId: "es-a1"`. Recognized legacy profiles without a `courseId` continue to open `it-a1`. Schema 4 profiles without a `courseId` are refused. An unregistered id is refused until that pack is installed.
 7. After the pack is registered, Profile can switch courses. Each course keeps its own attempts, placement, lesson position, weights, and derived achievements.
 
 The `CoursePack` boundary stays in place. Production still registers only `it-a1` until a real second pack is added. T09 uses synthetic `it-a2` and `es-a1` fixtures.
@@ -283,9 +285,37 @@ Expected coverage:
 
 - Typecheck passes.
 - Unit tests include the earlier lesson, audio, shuffle, crypto, sync, placement, journey, and curriculum coverage, plus the `es-a1` plugin test, the boundary test, the T01–T08 regression matrix, T09 multi-course tests, and recovery tests.
-- A legacy payload with no `courseId` opens as `it-a1` and keeps its attempts.
+- A recognized legacy payload with no `courseId` opens as `it-a1` and keeps its attempts. Schema 4 with a missing `courseId` is refused.
 - An unknown pack or future schema leaves the original encrypted bytes in place and does not PUT.
-- Production build emits a flat `dist/index.html` and `dist/sw.js` with cache `imparare-a-tavola-v12`.
+- Production build emits a flat `dist/index.html` and `dist/sw.js` with cache `imparare-a-tavola-v13-5`.
 - Playwright smoke tests cover desktop 1280×800 and mobile 390×844 under `/imparare-a-tavola/`.
 
 Live GitHub Pages publish, live token rotation, and real learner files were not part of this pass.
+
+## 7. Reliability release v13 and v13.1
+
+The v13 and v13.1 passes keep the `it-a1` v1.1.0 pack, scheduler, and accent-hint baseline unchanged. Finding 11 remains the current product policy: an accent hint still counts as correct and can retire the exercise. That learning-policy change belongs to Phase 4, together with any course-content or scheduler revision. Phase 4 is out of scope for this reliability work.
+
+Write path invariants added in v13:
+
+- `lastObservedSha` records the SHA that was fetched. `lastAcceptedCommonSha` advances only after the remote opened and reconciled.
+- A durable write block is stored per lookup id when the remote cannot be decrypted, the profile is unsupported, a conflict is unresolved, or a stale local cache could not be opened with the current password.
+- The shared save path refuses PUT while that block is present, including queued jobs, manual saves, password changes, and startup retries.
+- Sign-in with the current remote password can open the newer remote even when a stale local cache uses the previous password. The stale encrypted bytes are kept for download, and saving stays blocked until the learner keeps the opened cloud copy.
+- Clearing a sync token marks a local disconnect so the next sign-in does not silently re-inherit the remote token.
+- Write blocks survive repeated sign-in and offline sign-in until the learner explicitly resolves them.
+- An unbound legacy browser token is never assigned to the next account that signs in.
+- Retry, reconnect, and startup resume reconcile the queued snapshot with any later local edits before uploading.
+- Each tab saves against the revision it loaded. A newer shared revision from another tab triggers re-read and reconcile, or a durable conflict if the branches cannot merge.
+- Password changes are deferred while an upload is pending. The current password remains in effect until the queue is synchronized.
+- An unreadable pending envelope is retained and never reused as authorization to overwrite the remote with caller state.
+- Conflict recovery can export the current copy and the queued-merge or cloud copy, then resolve by keeping one settings branch plus compatible answers. The write block stays set if resolution fails.
+- Idle tabs ignore equivalent storage updates so two signed-in windows do not rewrite the encrypted cache in a loop.
+- Conflict resolution is one queued operation per profile. It requires a usable sync credential, a readable cloud revision, and a verified read-back before the write block is cleared.
+- A settings choice may settle only the two displayed preference sets. A later reset, course mismatch, or incompatible session keeps every branch and asks for a fresh decision.
+- Sign-in conflicts store both encrypted branches so the learner can download them after reload.
+- The conflict screen shows name, daily goal, self-assessed level, learning goal, and category weights for each copy.
+- If a fresh sign-in finds a third cloud preference set, the stored pair stays exportable and the learner may accept only the updated cloud settings, or leave the decision pending.
+- A quota error after a confirmed cloud write returns a storage-failed status and keeps the queue, conflict records, and write block for retry.
+- An explicit browser credential override is preferred over the embedded profile credential and is never copied into the encrypted profile.
+- A settings choice is bound to the ordered encrypted pair that was displayed. If that pair changes before the task starts, the write is refused and the learner is asked to review again.
