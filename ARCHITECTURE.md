@@ -4,7 +4,7 @@
 
 **Course Foundry** is the shared learning platform: React UI shell, course-pack registry, learning engine, encrypted learner profiles, and GitHub Contents API sync. **Imparare a Tavola** is the themed Italian A1 front-end and the default course pack `it-a1`. Other languages or CEFR levels can be added as packs without renaming the platform.
 
-This document describes the verified implementation after the Phase 0–2B hardening pass, the v13 through v13.6 reliability releases, the `it-a1` v2.0.0 course extension, and the v14.1 reliability fix. Safe profile loading, conflict-aware sync, credential isolation, a reversible data contract, durable pending uploads, write blocks on unreadable or disputed remotes, and coherent backup snapshots stay in place. Course content is now the 12-unit / 432-item `it-a1` v2.0.0 pack. Accent-hint grading is unchanged.
+This document describes the verified implementation after the Phase 0–2B hardening pass, the v13 through v13.6 reliability releases, the `it-a1` v2.0.0 course extension, the v14.1 reliability fix, and the v14.2 English-comprehension grading update. Safe profile loading, conflict-aware sync, credential isolation, a reversible data contract, durable pending uploads, write blocks on unreadable or disputed remotes, and coherent backup snapshots stay in place. Course content is now the 12-unit / 432-item `it-a1` v2.0.0 pack. Accent-hint grading is unchanged. Target-language typed answers stay strict.
 
 ### Platform versus course
 
@@ -143,7 +143,7 @@ sequenceDiagram
 ├── ARCHITECTURE.md              This document
 ├── index.html                   First-paint shell for the default course
 ├── public/
-│   ├── sw.js                    Offline cache, imparare-a-tavola-v14-1
+│   ├── sw.js                    Offline cache, imparare-a-tavola-v14-2
 │   ├── manifest.webmanifest
 │   ├── favicon.svg
 │   └── icon.svg
@@ -213,7 +213,7 @@ Scheduling, retirement, Hear it, placement, weekly report, and journey evaluatio
 | `github.ts` | Read and write `data/users/<lookupId>.enc.json` | PUT uses the caller’s base SHA. 409/422 is a conflict, not a cue to fetch a fresh SHA for the same stale body. |
 | `pending.ts` | Persist unfinished uploads and write blocks | Stores the encrypted envelope, generation, observed SHA, accepted common SHA, and a durable per-account write block. No password or token is written in plaintext. |
 | `sync.ts` | Manual and automatic save | One queue per lookup id. Bounded retries. A write block prevents PUT. Resume after retry exhaustion starts a new bounded cycle. A late older upload cannot clear a newer generation. |
-| `public/sw.js` | Cache the flat app shell | Cache name `imparare-a-tavola-v14-1`. Activate deletes only caches whose names start with `imparare-a-tavola-`. Navigation prefers the network, then the cache. |
+| `public/sw.js` | Cache the flat app shell | Cache name `imparare-a-tavola-v14-2`. Activate deletes only caches whose names start with `imparare-a-tavola-`. Navigation prefers the network, then the cache. |
 
 Plaintext progress and the password are not written to `localStorage`. The encrypted cache key is `imparare-enc-<lookupId>`. A recovery copy, when needed, is `imparare-enc-recovery-<lookupId>`.
 
@@ -287,7 +287,7 @@ Expected coverage:
 - Unit tests include the earlier lesson, audio, shuffle, crypto, sync, placement, journey, and curriculum coverage, plus the `es-a1` plugin test, the boundary test, the T01–T08 regression matrix, T09 multi-course tests, and recovery tests.
 - A recognized legacy payload with no `courseId` opens as `it-a1` and keeps its attempts. Schema 4 with a missing `courseId` is refused.
 - An unknown pack or future schema leaves the original encrypted bytes in place and does not PUT.
-- Production build emits a flat `dist/index.html` and `dist/sw.js` with cache `imparare-a-tavola-v14-1`.
+- Production build emits a flat `dist/index.html` and `dist/sw.js` with cache `imparare-a-tavola-v14-2`.
 - Playwright smoke tests cover desktop 1280×800 and mobile 390×844 under `/imparare-a-tavola/`.
 
 Live GitHub Pages publish, live token rotation, and real learner files were not part of this pass.
@@ -340,3 +340,11 @@ v14.1 keeps the `it-a1` v2.0.0 pack and the v14 sync model. Two upgrade failures
 Legacy profiles can contain more than one `Attempt` record with the same `id` and different `at` timestamps, sometimes with different `correct` values. Merge now keys attempts by `(id, at)`, keeps every distinct record, and still conflicts when two records share both `id` and `at` but disagree on the answer fields. Opening a schema 4 profile keeps those reused-id records instead of collapsing them.
 
 If an older build stored an `unresolved-conflict` block and `imparare-conflict-*` copies, sign-in on v14.1 re-checks the cached local copy, any queued upload, the stored conflict copies, and the fresh cloud copy. When those copies now reconcile, the stale block and stored pair are cleared, local progress is kept, and cloud sync continues. A genuine settings, session, placement, or reset conflict stays blocked.
+
+## 10. English-comprehension grading v14.2
+
+Typed items whose expected answer language is English, marked with `answerLanguage: "en"` from pack metadata, use a scoped comprehension matcher. The matcher expands standard English contractions to their full forms and treats the definite article `the` as optional when every remaining content word and the polarity still match. That lets a learner show understanding of the prompt without being marked wrong for `I'm` versus `I am`, or for `dinner` versus `the dinner`.
+
+Target-language typed items, including `Write in Italian:` prompts, fill-in-the-blank drills, and article or grammar answers, keep the previous strict normalized equality. Missing or wrong articles, conjugations, prepositions, and words still fail. Accent-hint behavior for target-language answers is unchanged. English-output items still reject a wrong subject, verb meaning, noun, or negation.
+
+The `it-a1` pack sets `answerLanguage: "en"` on `Write in English:` input items and leaves Italian-output items unmarked, so the UI and placement scorer pass the flag only for English comprehension answers. Natural English paraphrases that the matcher does not invent, such as `making` or `cooking` for a preparing-dinner prompt, live in `acceptedAnswers`.
