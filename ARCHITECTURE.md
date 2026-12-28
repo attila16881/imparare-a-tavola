@@ -4,7 +4,7 @@
 
 **Course Foundry** is the shared learning platform: React UI shell, course-pack registry, learning engine, encrypted learner profiles, and GitHub Contents API sync. **Imparare a Tavola** is the themed Italian A1 front-end and the default course pack `it-a1`. Other languages or CEFR levels can be added as packs without renaming the platform.
 
-This document describes the verified implementation after the Phase 0–2B hardening pass, the v13 through v13.6 reliability releases, and the `it-a1` v2.0.0 course extension. Safe profile loading, conflict-aware sync, credential isolation, a reversible data contract, durable pending uploads, write blocks on unreadable or disputed remotes, and coherent backup snapshots stay in place. Course content is now the 12-unit / 432-item `it-a1` v2.0.0 pack. Accent-hint grading is unchanged.
+This document describes the verified implementation after the Phase 0–2B hardening pass, the v13 through v13.6 reliability releases, the `it-a1` v2.0.0 course extension, and the v14.1 reliability fix. Safe profile loading, conflict-aware sync, credential isolation, a reversible data contract, durable pending uploads, write blocks on unreadable or disputed remotes, and coherent backup snapshots stay in place. Course content is now the 12-unit / 432-item `it-a1` v2.0.0 pack. Accent-hint grading is unchanged.
 
 ### Platform versus course
 
@@ -143,7 +143,7 @@ sequenceDiagram
 ├── ARCHITECTURE.md              This document
 ├── index.html                   First-paint shell for the default course
 ├── public/
-│   ├── sw.js                    Offline cache, imparare-a-tavola-v14-0
+│   ├── sw.js                    Offline cache, imparare-a-tavola-v14-1
 │   ├── manifest.webmanifest
 │   ├── favicon.svg
 │   └── icon.svg
@@ -207,13 +207,13 @@ Scheduling, retirement, Hear it, placement, weekly report, and journey evaluatio
 | `storage.ts` | Normalize saved state | Known fields are clamped. `historyEpoch` records resets. Export captures the active course once. Restore reconciles top-level and nested copies by reset epoch and attempt ids instead of blindly preferring the nested map. |
 | `courseProgress.ts` | Switch the active course | Snapshots the current course, then restores the target course’s attempts, placement, lesson position, and weights. |
 | `recovery.ts` | Password, token, and backup recovery | Re-encrypts after keeping the previous encrypted bytes. |
-| `merge.ts` | Combine two readable states | Distinct attempt ids union. Conflicting answers, settings, placement, sessions, or resets surface a conflict. A finished or unstarted older session yields to a later lesson or day. Credentials are never merged as history. |
-| `auth.ts` | Sign-in | Distinguishes invalid password, absent profile, network failure, damaged envelope, and unsupported profile. A remote that fails to open is not treated as empty. Observed SHA is stored separately from the last accepted common SHA. |
+| `merge.ts` | Combine two readable states | Distinct attempt records union by `(id, at)`. The same id at different timestamps is kept. The same id and timestamp with a different answer is a conflict. Settings, placement, sessions, or resets can also surface a conflict. A finished or unstarted older session yields to a later lesson or day. Credentials are never merged as history. |
+| `auth.ts` | Sign-in | Distinguishes invalid password, absent profile, network failure, damaged envelope, and unsupported profile. A remote that fails to open is not treated as empty. Observed SHA is stored separately from the last accepted common SHA. A stale `unresolved-conflict` block is cleared on sign-in when the cached copy, queued upload, stored conflict copies, and cloud copy now reconcile. |
 | `credentials.ts` | Browser tokens | Tokens are stored per lookup id. An explicit browser override is marked per learner and preferred over the embedded profile credential. An unbound legacy `tavola-gh-token` is not returned for another lookup, and scoped writes do not mirror a global plaintext copy. |
 | `github.ts` | Read and write `data/users/<lookupId>.enc.json` | PUT uses the caller’s base SHA. 409/422 is a conflict, not a cue to fetch a fresh SHA for the same stale body. |
 | `pending.ts` | Persist unfinished uploads and write blocks | Stores the encrypted envelope, generation, observed SHA, accepted common SHA, and a durable per-account write block. No password or token is written in plaintext. |
 | `sync.ts` | Manual and automatic save | One queue per lookup id. Bounded retries. A write block prevents PUT. Resume after retry exhaustion starts a new bounded cycle. A late older upload cannot clear a newer generation. |
-| `public/sw.js` | Cache the flat app shell | Cache name `imparare-a-tavola-v14-0`. Activate deletes only caches whose names start with `imparare-a-tavola-`. Navigation prefers the network, then the cache. |
+| `public/sw.js` | Cache the flat app shell | Cache name `imparare-a-tavola-v14-1`. Activate deletes only caches whose names start with `imparare-a-tavola-`. Navigation prefers the network, then the cache. |
 
 Plaintext progress and the password are not written to `localStorage`. The encrypted cache key is `imparare-enc-<lookupId>`. A recovery copy, when needed, is `imparare-enc-recovery-<lookupId>`.
 
@@ -227,7 +227,7 @@ Plaintext progress and the password are not written to `localStorage`. The encry
 
 ### Sync and conflict rules
 
-- Attempts: union by immutable id. The same id with a different answer or timestamp is a conflict. Legacy ids are kept; they are not re-issued, which avoids double-counting.
+- Attempts: union by `(id, at)`. Legacy profiles may reuse an attempt id at a later timestamp; those records are kept. The same id and the same timestamp with a different answer, exercise, subject, subtopic, or day is a conflict. Legacy ids are kept; they are not re-issued, which avoids double-counting.
 - Preferences: if the two profiles differ, conflict. A settings-only edit is not dropped because the other branch added attempts.
 - Lesson history: union by lesson number, day, completion time, and score so both merge orders keep the same records.
 - Placement: the later `at` wins when only one sitting is newer; otherwise conflict.
@@ -287,7 +287,7 @@ Expected coverage:
 - Unit tests include the earlier lesson, audio, shuffle, crypto, sync, placement, journey, and curriculum coverage, plus the `es-a1` plugin test, the boundary test, the T01–T08 regression matrix, T09 multi-course tests, and recovery tests.
 - A recognized legacy payload with no `courseId` opens as `it-a1` and keeps its attempts. Schema 4 with a missing `courseId` is refused.
 - An unknown pack or future schema leaves the original encrypted bytes in place and does not PUT.
-- Production build emits a flat `dist/index.html` and `dist/sw.js` with cache `imparare-a-tavola-v14-0`.
+- Production build emits a flat `dist/index.html` and `dist/sw.js` with cache `imparare-a-tavola-v14-1`.
 - Playwright smoke tests cover desktop 1280×800 and mobile 390×844 under `/imparare-a-tavola/`.
 
 Live GitHub Pages publish, live token rotation, and real learner files were not part of this pass.
@@ -332,3 +332,11 @@ The Progress roadmap marks a unit **Completed** only when every item in that uni
 **Practice / Re-run unit** on the roadmap starts a side sitting for that unit. The sitting prefers rewritten typed-translation items, then unresolved mistakes, then the rest of the unit. Answers append to `attempts`. The sitting does not increment `completedLessons` or rewrite `lessonHistory`. Leaving practice rebuilds the main lesson from remaining content. Sync merge keeps the main lesson session when the other copy is a unit-practice sitting, because practice answers are already in the attempt union.
 
 This pass does not publish GitHub Pages.
+
+## 9. Reliability release v14.1
+
+v14.1 keeps the `it-a1` v2.0.0 pack and the v14 sync model. Two upgrade failures are fixed.
+
+Legacy profiles can contain more than one `Attempt` record with the same `id` and different `at` timestamps, sometimes with different `correct` values. Merge now keys attempts by `(id, at)`, keeps every distinct record, and still conflicts when two records share both `id` and `at` but disagree on the answer fields. Opening a schema 4 profile keeps those reused-id records instead of collapsing them.
+
+If an older build stored an `unresolved-conflict` block and `imparare-conflict-*` copies, sign-in on v14.1 re-checks the cached local copy, any queued upload, the stored conflict copies, and the fresh cloud copy. When those copies now reconcile, the stale block and stored pair are cleared, local progress is kept, and cloud sync continues. A genuine settings, session, placement, or reset conflict stays blocked.
