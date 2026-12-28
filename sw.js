@@ -1,4 +1,4 @@
-const CACHE = "imparare-a-tavola-v14-1";
+const CACHE = "imparare-a-tavola-v14-2";
 const CACHE_PREFIX = "imparare-a-tavola-";
 const FILES = ["./", "./index.html", "./favicon.svg", "./icon.svg", "./manifest.webmanifest", "./sw.js"];
 
